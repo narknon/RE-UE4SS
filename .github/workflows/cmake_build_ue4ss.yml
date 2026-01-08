@@ -278,11 +278,16 @@ jobs:
           }
 
       # Collect artifacts based on what was built
+      # Structure mirrors release zip:
+      #   dwmapi.dll        (proxy in root)
+      #   ue4ss/            (UE4SS.dll, UE4SS.pdb, Mods/<ModName>/dlls/main.dll)
+      #   UVTD/             (UVTD.exe, UVTD.pdb - separate from ue4ss)
       - name: Calculate Files For Artifact Inclusion
         id: calc-files-artifact
         if: ${{inputs.should-upload-artifact == true}}
         run: |
           $artifact_dir = New-Item -Path '${{runner.temp}}/ue4ss_artifacts/' -ItemType Directory -Force
+          $ue4ss_dir = New-Item -Path "$artifact_dir/ue4ss" -ItemType Directory -Force
           $buildDir = "${{ steps.build_dir.outputs.name }}"
           $buildMode = "${{inputs.build-mode}}"
 
@@ -305,23 +310,38 @@ jobs:
           Write-Host "Should have proxy: $shouldHaveProxy"
           Write-Host "Should have UVTD: $shouldHaveUVTD"
 
-          # Collect UE4SS.dll and dwmapi.dll (proxy) if needed
+          # Collect UE4SS.dll and UE4SS.pdb into ue4ss/, dwmapi.dll into root
           if ($includeUE4SS) {
-            if ($shouldHaveProxy) {
-              $ue4ssFiles = Get-ChildItem -Path $buildDir -Recurse -Include "UE4SS.dll","UE4SS.pdb","dwmapi.dll" -ErrorAction SilentlyContinue
-            } else {
-              $ue4ssFiles = Get-ChildItem -Path $buildDir -Recurse -Include "UE4SS.dll","UE4SS.pdb" -ErrorAction SilentlyContinue
+            # Find and copy UE4SS.dll and UE4SS.pdb to ue4ss/
+            $ue4ssDll = Get-ChildItem -Path $buildDir -Recurse -Filter "UE4SS.dll" -ErrorAction SilentlyContinue | Where-Object {
+              $_.FullName -notlike "*\_deps\*"
+            } | Select-Object -First 1
+            if ($ue4ssDll) {
+              Write-Host "✓ Found UE4SS.dll"
+              Copy-Item $ue4ssDll.FullName -Destination $ue4ss_dir -Force
             }
-            foreach ($file in $ue4ssFiles) {
-              if ($file.FullName -notlike "*\_deps\*") {
-                Write-Host "✓ Found UE4SS file: $($file.Name)"
-                Copy-Item $file.FullName -Destination $artifact_dir -Force
+
+            $ue4ssPdb = Get-ChildItem -Path $buildDir -Recurse -Filter "UE4SS.pdb" -ErrorAction SilentlyContinue | Where-Object {
+              $_.FullName -notlike "*\_deps\*"
+            } | Select-Object -First 1
+            if ($ue4ssPdb) {
+              Write-Host "✓ Found UE4SS.pdb"
+              Copy-Item $ue4ssPdb.FullName -Destination $ue4ss_dir -Force
+            }
+
+            # Find and copy dwmapi.dll to root (proxy loader)
+            if ($shouldHaveProxy) {
+              $proxyDll = Get-ChildItem -Path $buildDir -Recurse -Filter "dwmapi.dll" -ErrorAction SilentlyContinue | Where-Object {
+                $_.FullName -notlike "*\_deps\*"
+              } | Select-Object -First 1
+              if ($proxyDll) {
+                Write-Host "✓ Found dwmapi.dll (proxy)"
+                Copy-Item $proxyDll.FullName -Destination $artifact_dir -Force
               }
             }
           }
 
-          # Dynamically collect all C++ mod DLLs
-          # Discover mod names from cppmods directory structure
+          # Dynamically collect all C++ mod DLLs into ue4ss/Mods/<ModName>/dlls/
           if ($includeCppMods -and (Test-Path "cppmods")) {
             $modDirs = Get-ChildItem -Path "cppmods" -Directory | Where-Object {
               Test-Path (Join-Path $_.FullName "CMakeLists.txt")
@@ -330,20 +350,21 @@ jobs:
               $modName = $modDir.Name
               Write-Host "Looking for C++ mod: $modName"
 
-              # Search for the mod DLL (and PDB if dev build)
               $modDll = Get-ChildItem -Path $buildDir -Recurse -Filter "$modName.dll" -ErrorAction SilentlyContinue | Where-Object {
                 $_.FullName -notlike "*\_deps\*"
               } | Select-Object -First 1
 
               if ($modDll) {
-                Write-Host "✓ Found C++ mod DLL: $($modDll.Name)"
-                Copy-Item $modDll.FullName -Destination $artifact_dir -Force
+                # Create mod directory structure: ue4ss/Mods/<ModName>/dlls/
+                $modDllDir = New-Item -Path "$ue4ss_dir/Mods/$modName/dlls" -ItemType Directory -Force
+                Write-Host "✓ Found C++ mod: $modName -> ue4ss/Mods/$modName/dlls/main.dll"
+                Copy-Item $modDll.FullName -Destination "$modDllDir/main.dll" -Force
 
                 # Also collect PDB if it exists
                 $modPdb = $modDll.FullName -replace '\.dll$', '.pdb'
                 if (Test-Path $modPdb) {
-                  Write-Host "✓ Found C++ mod PDB: $(Split-Path $modPdb -Leaf)"
-                  Copy-Item $modPdb -Destination $artifact_dir -Force
+                  Write-Host "✓ Found C++ mod PDB: $modName -> ue4ss/Mods/$modName/dlls/main.pdb"
+                  Copy-Item $modPdb -Destination "$modDllDir/main.pdb" -Force
                 }
               } else {
                 Write-Host "⚠ Warning: $modName.dll not found in build output"
@@ -351,61 +372,61 @@ jobs:
             }
           }
 
-          # Collect UVTD files (only for Game__Shipping__Win64)
-          # CMake target is UnrealVTableDumper, so look for both possible names
+          # Collect UVTD files into UVTD/ folder (only for Game__Shipping__Win64)
           if ($includeUVTD -and $shouldHaveUVTD) {
-            $uvtdFiles = Get-ChildItem -Path $buildDir -Recurse -Include "UVTD.exe","UVTD.pdb","UnrealVTableDumper.exe","UnrealVTableDumper.pdb" -ErrorAction SilentlyContinue
-            foreach ($file in $uvtdFiles) {
-              if ($file.FullName -notlike "*\_deps\*") {
-                Write-Host "✓ Found UVTD file: $($file.Name)"
-                # Rename UnrealVTableDumper to UVTD for consistency
-                if ($file.Name -like "UnrealVTableDumper.*") {
-                  $newName = $file.Name -replace "UnrealVTableDumper", "UVTD"
-                  Copy-Item $file.FullName -Destination "$artifact_dir\$newName" -Force
-                } else {
-                  Copy-Item $file.FullName -Destination $artifact_dir -Force
-                }
-              }
+            $uvtd_dir = New-Item -Path "$artifact_dir/UVTD" -ItemType Directory -Force
+
+            $uvtdExe = Get-ChildItem -Path $buildDir -Recurse -Include "UVTD.exe","UnrealVTableDumper.exe" -ErrorAction SilentlyContinue | Where-Object {
+              $_.FullName -notlike "*\_deps\*"
+            } | Select-Object -First 1
+            if ($uvtdExe) {
+              Write-Host "✓ Found UVTD executable -> UVTD/UVTD.exe"
+              Copy-Item $uvtdExe.FullName -Destination "$uvtd_dir/UVTD.exe" -Force
+            }
+
+            $uvtdPdb = Get-ChildItem -Path $buildDir -Recurse -Include "UVTD.pdb","UnrealVTableDumper.pdb" -ErrorAction SilentlyContinue | Where-Object {
+              $_.FullName -notlike "*\_deps\*"
+            } | Select-Object -First 1
+            if ($uvtdPdb) {
+              Write-Host "✓ Found UVTD PDB -> UVTD/UVTD.pdb"
+              Copy-Item $uvtdPdb.FullName -Destination "$uvtd_dir/UVTD.pdb" -Force
             }
           }
 
-          # Validate that required files were collected (only check files we expect)
+          # Validate that required files were collected
           $missingFiles = @()
 
           if ($includeUE4SS) {
-            # Always require UE4SS.dll
-            if (-not (Test-Path "$artifact_dir\UE4SS.dll")) {
+            if (-not (Test-Path "$ue4ss_dir/UE4SS.dll")) {
               Write-Host "❌ ERROR: Required UE4SS.dll not found!"
-              $missingFiles += "UE4SS.dll"
+              $missingFiles += "ue4ss/UE4SS.dll"
             }
 
-            # Only require dwmapi.dll for Shipping and Debug configs
             if ($shouldHaveProxy) {
-              if (-not (Test-Path "$artifact_dir\dwmapi.dll")) {
+              if (-not (Test-Path "$artifact_dir/dwmapi.dll")) {
                 Write-Host "❌ ERROR: Required dwmapi.dll not found for $buildMode!"
                 $missingFiles += "dwmapi.dll"
               }
             }
           }
 
-          # Only require UVTD.exe for Game__Shipping__Win64
           if ($includeUVTD -and $shouldHaveUVTD) {
-            if (-not (Test-Path "$artifact_dir\UVTD.exe")) {
+            if (-not (Test-Path "$artifact_dir/UVTD/UVTD.exe")) {
               Write-Host "❌ ERROR: Required UVTD.exe not found!"
-              $missingFiles += "UVTD.exe"
+              $missingFiles += "UVTD/UVTD.exe"
             }
           }
 
           # Summary of collected artifacts
           Write-Host "`n========== Artifact Summary =========="
-          $artifacts = Get-ChildItem -Path $artifact_dir -ErrorAction SilentlyContinue
+          $artifacts = Get-ChildItem -Path $artifact_dir -Recurse -File -ErrorAction SilentlyContinue
           Write-Host "Total files collected: $($artifacts.Count)"
 
           if ($artifacts.Count -gt 0) {
-            # Group by extension
-            $artifacts | Group-Object Extension | ForEach-Object {
-              Write-Host "$($_.Name) files: $($_.Count)"
-              $_.Group | ForEach-Object { Write-Host "  - $($_.Name)" }
+            Write-Host "`nStructure:"
+            $artifacts | ForEach-Object {
+              $relativePath = $_.FullName.Substring($artifact_dir.FullName.Length + 1)
+              Write-Host "  $relativePath"
             }
           }
 

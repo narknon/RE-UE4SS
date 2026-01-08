@@ -35,12 +35,23 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.calculate-modes.outputs.matrix }}
+      build-uvtd: ${{ steps.check-changes.outputs.build-uvtd }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.UEPSEUDO_PAT }}
+          fetch-depth: 0  # Need full history to detect changes
           # Note: We don't need submodules for this job - only reading ProjectConfig.cmake
+
+      # Check what changed to determine what to build
+      - name: Check changes
+        id: check-changes
+        uses: ./.github/actions/check-changes
+        with:
+          event-name: ${{ github.event_name }}
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
 
       - name: Extract CMake Build Modes
         id: extract-modes
@@ -103,6 +114,7 @@ jobs:
       commit-sha: ${{ github.sha }} # This is the SHA of the PR merge result, not the HEAD of the PR branch!
       should-upload-artifact: ${{ matrix.artifact }}
       artifact-retention-days: 14
+      build-uvtd: ${{ needs.calculate-matrix.outputs.build-uvtd == 'true' }}
 
   # Build one mode with Clang-CL to verify compiler compatibility
   build-clang:

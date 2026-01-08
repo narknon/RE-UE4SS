@@ -31,6 +31,7 @@ jobs:
     outputs:
       build-ue4ss: ${{ steps.check.outputs.build-ue4ss }}
       build-cppmods: ${{ steps.check.outputs.build-cppmods }}
+      build-uvtd: ${{ steps.check.outputs.build-uvtd }}
       assets-only: ${{ steps.check.outputs.assets-only }}
     steps:
       - name: Checkout
@@ -40,56 +41,9 @@ jobs:
 
       - name: Check what changed
         id: check
-        run: |
-          # For workflow_dispatch, always build everything
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "Manual trigger - full build"
-            echo "build-ue4ss=true" >> $GITHUB_OUTPUT
-            echo "build-cppmods=true" >> $GITHUB_OUTPUT
-            echo "assets-only=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # Get changed files compared to previous commit
-          CHANGED_FILES=$(git diff --name-only HEAD^ HEAD 2>/dev/null || echo "")
-
-          if [ -z "$CHANGED_FILES" ]; then
-            echo "No changed files detected - full build"
-            echo "build-ue4ss=true" >> $GITHUB_OUTPUT
-            echo "build-cppmods=true" >> $GITHUB_OUTPUT
-            echo "assets-only=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          echo "Changed files:"
-          echo "$CHANGED_FILES"
-
-          # Check for UE4SS code changes (including workflow changes which should trigger full build)
-          UE4SS_CHANGES=$(echo "$CHANGED_FILES" | grep -E "^(UE4SS/|deps/|CMakeLists\.txt|cmake/|\.github/workflows/)" || true)
-
-          # Check for C++ mod changes
-          CPPMOD_CHANGES=$(echo "$CHANGED_FILES" | grep -E "^cppmods/" || true)
-
-          # Check for asset-only changes (no code changes)
-          CODE_CHANGES=$(echo "$CHANGED_FILES" | grep -E "^(UE4SS/|deps/|CMakeLists\.txt|cmake/|cppmods/)" || true)
-
-          if [ -n "$UE4SS_CHANGES" ]; then
-            echo "UE4SS code changes detected"
-            echo "build-ue4ss=true" >> $GITHUB_OUTPUT
-            echo "build-cppmods=true" >> $GITHUB_OUTPUT  # C++ mods depend on UE4SS
-            echo "assets-only=false" >> $GITHUB_OUTPUT
-          elif [ -n "$CPPMOD_CHANGES" ]; then
-            echo "C++ mod changes detected (no UE4SS changes)"
-            echo "build-ue4ss=true" >> $GITHUB_OUTPUT  # Need UE4SS to build mods
-            echo "build-cppmods=true" >> $GITHUB_OUTPUT
-            echo "assets-only=false" >> $GITHUB_OUTPUT
-          else
-            # No UE4SS or C++ mod changes - must be asset-only
-            echo "Only asset changes detected - reusing last build"
-            echo "build-ue4ss=false" >> $GITHUB_OUTPUT
-            echo "build-cppmods=false" >> $GITHUB_OUTPUT
-            echo "assets-only=true" >> $GITHUB_OUTPUT
-          fi
+        uses: ./.github/actions/check-changes
+        with:
+          event-name: ${{ github.event_name }}
 
   # Build UE4SS if code changed
   build:
@@ -104,6 +58,7 @@ jobs:
       artifact-retention-days: 1
       build-ue4ss: ${{ needs.check-changes.outputs.build-ue4ss == 'true' }}
       build-cppmods: ${{ needs.check-changes.outputs.build-cppmods == 'true' }}
+      build-uvtd: ${{ needs.check-changes.outputs.build-uvtd == 'true' }}
 
   # Download from last release if only assets changed
   download-existing:

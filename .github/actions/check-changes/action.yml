@@ -1,0 +1,130 @@
+name: 'Check Changes'
+description: 'Detects what changed to determine which components need to be built'
+
+inputs:
+  base-sha:
+    description: 'Base commit SHA to compare against'
+    required: false
+    default: ''
+  head-sha:
+    description: 'Head commit SHA to compare'
+    required: false
+    default: ''
+  event-name:
+    description: 'GitHub event name (e.g., pull_request, push, workflow_dispatch)'
+    required: true
+
+outputs:
+  build-ue4ss:
+    description: 'Whether UE4SS needs to be built'
+    value: ${{ steps.check.outputs.build-ue4ss }}
+  build-cppmods:
+    description: 'Whether C++ mods need to be built'
+    value: ${{ steps.check.outputs.build-cppmods }}
+  build-uvtd:
+    description: 'Whether UVTD needs to be built'
+    value: ${{ steps.check.outputs.build-uvtd }}
+  assets-only:
+    description: 'Whether only assets changed (no code)'
+    value: ${{ steps.check.outputs.assets-only }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Check what changed
+      id: check
+      shell: bash
+      run: |
+        # For workflow_dispatch, always build everything
+        if [ "${{ inputs.event-name }}" = "workflow_dispatch" ]; then
+          echo "Manual trigger - full build"
+          echo "build-ue4ss=true" >> $GITHUB_OUTPUT
+          echo "build-cppmods=true" >> $GITHUB_OUTPUT
+          echo "build-uvtd=true" >> $GITHUB_OUTPUT
+          echo "assets-only=false" >> $GITHUB_OUTPUT
+          exit 0
+        fi
+
+        # Determine base and head SHAs
+        BASE_SHA="${{ inputs.base-sha }}"
+        HEAD_SHA="${{ inputs.head-sha }}"
+
+        # For push events, compare against previous commit
+        if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+          BASE_SHA="HEAD^"
+          HEAD_SHA="HEAD"
+        fi
+
+        echo "Comparing $BASE_SHA..$HEAD_SHA"
+
+        # Get changed files
+        CHANGED_FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || echo "")
+
+        if [ -z "$CHANGED_FILES" ]; then
+          echo "No changed files detected - full build"
+          echo "build-ue4ss=true" >> $GITHUB_OUTPUT
+          echo "build-cppmods=true" >> $GITHUB_OUTPUT
+          echo "build-uvtd=true" >> $GITHUB_OUTPUT
+          echo "assets-only=false" >> $GITHUB_OUTPUT
+          exit 0
+        fi
+
+        echo "Changed files:"
+        echo "$CHANGED_FILES"
+
+        # UVTD dependencies (first-party only):
+        # UVTD itself, File, Input, DynamicOutput, Helpers, String
+        UVTD_PATHS="^(UVTD/|deps/first/File/|deps/first/Input/|deps/first/DynamicOutput/|deps/first/Helpers/|deps/first/String/)"
+
+        # Check for UE4SS code changes (including workflow changes which should trigger full build)
+        UE4SS_CHANGES=$(echo "$CHANGED_FILES" | grep -E "^(UE4SS/|deps/|CMakeLists\.txt|cmake/|\.github/workflows/)" || true)
+
+        # Check for C++ mod changes
+        CPPMOD_CHANGES=$(echo "$CHANGED_FILES" | grep -E "^cppmods/" || true)
+
+        # Check for UVTD changes
+        UVTD_CHANGES=$(echo "$CHANGED_FILES" | grep -E "$UVTD_PATHS" || true)
+
+        # Check for asset-only changes (no code changes)
+        CODE_CHANGES=$(echo "$CHANGED_FILES" | grep -E "^(UE4SS/|deps/|CMakeLists\.txt|cmake/|cppmods/|UVTD/)" || true)
+
+        # Determine what to build
+        BUILD_UE4SS=false
+        BUILD_CPPMODS=false
+        BUILD_UVTD=false
+        ASSETS_ONLY=false
+
+        if [ -n "$UE4SS_CHANGES" ]; then
+          echo "UE4SS code changes detected"
+          BUILD_UE4SS=true
+          BUILD_CPPMODS=true  # C++ mods depend on UE4SS
+        fi
+
+        if [ -n "$CPPMOD_CHANGES" ]; then
+          echo "C++ mod changes detected"
+          BUILD_UE4SS=true  # Need UE4SS to build mods
+          BUILD_CPPMODS=true
+        fi
+
+        if [ -n "$UVTD_CHANGES" ]; then
+          echo "UVTD or its dependencies changed"
+          BUILD_UVTD=true
+        fi
+
+        # If no code changes at all, it's assets-only
+        if [ -z "$CODE_CHANGES" ]; then
+          echo "Only asset changes detected"
+          ASSETS_ONLY=true
+        fi
+
+        echo "build-ue4ss=$BUILD_UE4SS" >> $GITHUB_OUTPUT
+        echo "build-cppmods=$BUILD_CPPMODS" >> $GITHUB_OUTPUT
+        echo "build-uvtd=$BUILD_UVTD" >> $GITHUB_OUTPUT
+        echo "assets-only=$ASSETS_ONLY" >> $GITHUB_OUTPUT
+
+        echo ""
+        echo "=== Build Decision ==="
+        echo "Build UE4SS: $BUILD_UE4SS"
+        echo "Build C++ Mods: $BUILD_CPPMODS"
+        echo "Build UVTD: $BUILD_UVTD"
+        echo "Assets only: $ASSETS_ONLY"
